@@ -5,7 +5,12 @@ pub use perceptual_core::Rgb;
 
 mod algorithm;
 
+pub use algorithm::hash_with_filter;
+
 /// Fingerprint a packed RGB8 image with 1 to 1024 pixels on each axis.
+///
+/// This standalone path combines convolution and block summation. Use
+/// [`hash_with_filter`] for comparisons with OpenCV-generated fingerprints.
 pub fn hash(image: &Rgb<'_>) -> Result<Vec<String>, &'static str> {
     image.validate()?;
     Ok(algorithm::hash(image))

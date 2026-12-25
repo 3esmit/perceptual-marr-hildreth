@@ -64,15 +64,20 @@ fn cubic(n: usize, fixed: bool) -> Vec<[(usize, f32); 4]> {
             let x = (p as f32 + 0.5) * n as f32 / SIDE as f32 - 0.5;
             let i = x.floor() as isize;
             let t = x - x.floor();
-            let u = 1.0 - t;
-            let center = |x: f32| ((1.25 * x - 2.25) * x) * x + 1.0;
-            let mut weights = [-0.75 * t * u * u, center(t), center(u), -0.75 * u * t * t];
-            if fixed {
+            let weights = if fixed {
+                let center = |x: f32| ((1.25 * x - 2.25) * x) * x + 1.0;
                 let v = t + 1.0;
-                weights[0] = ((-0.75 * v + 3.75) * v - 6.0) * v + 3.0;
-                weights[3] = 1.0 - weights[0] - weights[1] - weights[2];
-                weights = weights.map(|v| (v * 2048.0).round_ties_even() / 2048.0);
-            }
+                let a = ((-0.75 * v + 3.75) * v - 6.0) * v + 3.0;
+                let b = center(t);
+                let c = center(1.0 - t);
+                [a, b, c, 1.0 - a - b - c].map(|v| (v * 2048.0).round_ties_even() / 2048.0)
+            } else {
+                // The optimized resize path rounds each coefficient once.
+                let t = f64::from(t);
+                let u = 1.0 - t;
+                let center = |x: f64| ((1.25 * x - 2.25) * x) * x + 1.0;
+                [-0.75 * t * u * u, center(t), center(u), -0.75 * u * t * t].map(|v| v as f32)
+            };
             std::array::from_fn(|j| {
                 (
                     (i + j as isize - 1).clamp(0, n as isize - 1) as usize,
@@ -90,6 +95,8 @@ fn resize(src: Vec<u8>, w: usize, h: usize) -> Vec<u8> {
     // When an axis cannot fit all four taps, OpenCV falls back to
     // the generic byte resize path with 11 fractional bits per weight.
     let fixed = w.min(h) < 4;
+    let xs = cubic(w, fixed);
+    let border = |taps: &[(usize, f32); 4]| taps[0].0 == taps[1].0 || taps[2].0 == taps[3].0;
     let mut tmp = vec![[0.0f32; SIDE]; h];
     if w == 2 * SIDE {
         // The scanner's 1024-wide thumbnails always land on half pixels.
@@ -107,19 +114,52 @@ fn resize(src: Vec<u8>, w: usize, h: usize) -> Vec<u8> {
             }
         }
     } else {
-        let xs = cubic(w, fixed);
         for (row, out) in src.chunks_exact(w).zip(&mut tmp) {
             for (sample, col) in out.iter_mut().zip(&xs) {
-                *sample = col.iter().map(|&(x, a)| row[x] as f32 * a).sum();
+                let [a, b, c, d] = col.map(|(x, weight)| f32::from(row[x]) * weight);
+                *sample = (a + b) + (c + d);
             }
         }
     }
+    let margin = if fixed {
+        0
+    } else {
+        xs.iter().take_while(|col| border(col)).count()
+    };
     let mut dst = vec![0; SIDE * SIDE];
     for (out, row) in dst.chunks_exact_mut(SIDE).zip(cubic(h, fixed)) {
         let [(a, wa), (b, wb), (c, wc), (d, wd)] = row.map(|(y, weight)| (&tmp[y], weight));
-        for (x, pixel) in out.iter_mut().enumerate() {
-            let v = a[x] * wa + b[x] * wb + c[x] * wc + d[x] * wd;
-            *pixel = rounded_byte(v);
+        if fixed {
+            for (x, pixel) in out.iter_mut().enumerate() {
+                let v = a[x] * wa + (b[x] * wb + (c[x] * wc + d[x] * wd));
+                *pixel = rounded_byte(v);
+            }
+            continue;
+        }
+        let edge = if border(&row) { SIDE / 2 } else { margin };
+        for x in edge..SIDE - edge {
+            let v = a[x].mul_add(wa, b[x] * wb) + c[x].mul_add(wc, d[x] * wd);
+            out[x] = rounded_byte(v);
+        }
+        // Replication on either axis switches both passes to the border path.
+        // The optimized filter fuses the first product on the two inner
+        // rows and the second on the two outer rows. Grouping all four
+        // identically changes pixels that land right on a half step.
+        for x in (0..edge).chain(SIDE - edge..SIDE) {
+            let [(_, s), (_, t), (_, u), (_, v)] = xs[x];
+            let horizontal = |i: usize| {
+                let start = row[i].0 * w;
+                let [a, b, c, d] = xs[x].map(|(j, _)| f32::from(src[start + j]));
+                let ab = if i == 0 || i == 3 {
+                    b.mul_add(t, a * s)
+                } else {
+                    a.mul_add(s, b * t)
+                };
+                d.mul_add(v, c.mul_add(u, ab))
+            };
+            let ac = horizontal(0) * wa + horizontal(2) * wc;
+            let bd = horizontal(1) * wb + horizontal(3) * wd;
+            out[x] = rounded_byte(ac + bd);
         }
     }
     dst
@@ -154,16 +194,64 @@ fn equalize(data: &mut [u8]) -> bool {
     true
 }
 
+fn mh_kernel() -> &'static [f32; 17 * 17] {
+    static KERNEL: OnceLock<[f32; 17 * 17]> = OnceLock::new();
+    KERNEL.get_or_init(|| {
+        std::array::from_fn(|i| {
+            let d = |v: usize| (v as f32 - 8.0) * 0.5;
+            let x = d(i % 17);
+            let y = d(i / 17);
+            let a = x * x + y * y;
+            // OpenCV uses a positive exponent here.
+            (2.0 - a) * (a * 0.5).exp()
+        })
+    })
+}
+
+/// Compute a Marr–Hildreth fingerprint using a caller-supplied 2D filter.
+///
+/// The filter receives a 512×512 equalized grayscale image and a 17×17
+/// kernel, both in row-major order. Return one finite f32 per pixel.
+/// To compare with OpenCV use its `filter2D` with `CV_32F`, a centered
+/// anchor, zero delta and the default reflected border. Use the same
+/// OpenCV build and CPU optimizations as the original fingerprints.
+pub fn hash_with_filter(
+    image: &Rgb<'_>,
+    filter: impl FnOnce(&[u8], &[f32]) -> Result<Vec<f32>, &'static str>,
+) -> Result<Vec<String>, &'static str> {
+    image.validate()?;
+    let mut data = resize(blur(image), image.width, image.height);
+    // Filtering a flat field can still produce distinct rounded responses.
+    equalize(&mut data);
+    let response = filter(&data, mh_kernel())?;
+    if response.len() != SIDE * SIDE || response.iter().any(|v| !v.is_finite()) {
+        return Err("expected a 512x512 finite filter response");
+    }
+    let rows = response.as_chunks::<SIDE>().0;
+    Ok(pack_blocks(|x, y| {
+        let start = x * 16;
+        std::array::from_fn(|dy| {
+            let top = (y + dy) * 16;
+            // OpenCV sums the rounded samples in double precision and
+            // converts each 16×16 block back to float before comparison.
+            let mut sum = 0.0;
+            for row in &rows[top..top + 16] {
+                for &sample in &row[start..start + 16] {
+                    sum += f64::from(sample);
+                }
+            }
+            sum as f32
+        })
+    }))
+}
+
 // Combine the 17x17 filter with the 16x16 sum before applying it. This
 // produces one 32x32 dot product per used block instead of 256 convolutions.
 fn block_kernel() -> [[f64; 32]; 32] {
     let mut kernel = [[0.0; 32]; 32];
     for y in 0..17 {
         for x in 0..17 {
-            let d = |v: usize| (v as f32 - 8.0) * 0.5;
-            let a = d(x) * d(x) + d(y) * d(y);
-            // OpenCV uses a positive exponent here.
-            let weight = f64::from((2.0 - a) * (a * 0.5).exp());
+            let weight = f64::from(mh_kernel()[y * 17 + x]);
             for row in &mut kernel[y..y + 16] {
                 for v in &mut row[x..x + 16] {
                     *v += weight;
@@ -200,6 +288,10 @@ pub fn hash(image: &Rgb<'_>) -> Vec<String> {
         }
         sums.map(|sum| sum as f32)
     };
+    pack_blocks(column)
+}
+
+fn pack_blocks(column: impl Fn(usize, usize) -> [f32; 3]) -> Vec<String> {
     let mut bits = Vec::with_capacity(576);
     // fillBlocks passes the row as the x coordinate of the source ROI.
     for x in (0..29).step_by(4) {
@@ -210,6 +302,59 @@ pub fn hash(image: &Rgb<'_>) -> Vec<String> {
         }
     }
     vec![pack_hex(bits)]
+}
+
+#[test]
+fn resize_matches_opencv_at_half_steps() {
+    // A three-pixel row takes the fixed-point interpolation path.
+    let narrow = vec![
+        105, 107, 109, 104, 106, 107, 102, 103, 105, 101, 102, 103, 101, 101, 102, 102, 102, 101,
+        104, 103, 102,
+    ];
+    assert_eq!(resize(narrow, 3, 7)[131 * SIDE + 214], 104);
+
+    // The top and right edges repeat source samples in both directions.
+    let mut corner = vec![0; 8 * 9];
+    corner[5..8].copy_from_slice(&[148, 153, 154]);
+    corner[13..16].copy_from_slice(&[147, 152, 153]);
+    assert_eq!(resize(corner, 8, 9)[6 * SIDE + 422], 154);
+}
+
+#[test]
+fn filtered_flat_input_keeps_rounded_responses_and_transposed_blocks() {
+    let image = Rgb {
+        width: 1,
+        height: 1,
+        pixels: &[85; 3],
+    };
+    let signature = hash_with_filter(&image, |data, kernel| {
+        assert_eq!(data.len(), SIDE * SIDE);
+        assert!(data.iter().all(|&value| value == 85));
+        assert_eq!(kernel.len(), 17 * 17);
+        assert_eq!(kernel[8 * 17 + 8], 2.0);
+        assert!(kernel[0] < -2.6e8);
+        let mut response = vec![0.0; data.len()];
+        // Column 1, row 2 is bit 5 in the first 3×3 neighborhood.
+        response[32 * SIDE + 16] = 1.0;
+        Ok(response)
+    })
+    .unwrap();
+    assert_eq!(signature, [format!("04{}", "00".repeat(71))]);
+}
+
+#[test]
+fn rejects_invalid_filter_results() {
+    let image = Rgb {
+        width: 1,
+        height: 1,
+        pixels: &[0; 3],
+    };
+    assert_eq!(
+        hash_with_filter(&image, |_, _| Err("filter error")),
+        Err("filter error")
+    );
+    assert!(hash_with_filter(&image, |_, _| Ok(vec![])).is_err());
+    assert!(hash_with_filter(&image, |data, _| Ok(vec![f32::NAN; data.len()])).is_err());
 }
 
 #[test]
