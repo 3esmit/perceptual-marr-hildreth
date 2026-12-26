@@ -1,21 +1,25 @@
-# perceptual-marr-hildreth
+# marr-hildreth
+
+Version 0.1.0
 
 OpenCV-style Marr–Hildreth image hashing in Rust with a 576-bit fingerprint.
+
+[**Benchmark results**](#performance) · **1.55× to 11.41× speedup** over the reference across 12 inputs. Rust used **35.46% to 91.24% less time** per call. All 12 outputs matched.
 
 ## Usage
 
 Add the library to a Rust project with Cargo.
 
 ```sh
-cargo add --git https://github.com/3esmit/perceptual-marr-hildreth.git perceptual-marr-hildreth
+cargo add --git https://github.com/3esmit/rust-marr-hildreth.git --branch codex/hash-compatibility-benchmarks marr-hildreth
 ```
 
 ```rust
-use perceptual_marr_hildreth::Rgb;
+use marr_hildreth::Rgb;
 
 let rgb = vec![127; 64 * 64 * 3];
 let image = Rgb { width: 64, height: 64, pixels: &rgb };
-let signature = perceptual_marr_hildreth::hash(&image).unwrap();
+let signature = marr_hildreth::hash(&image).unwrap();
 ```
 
 Pass one decoded `Rgb` image with each dimension between 1 and 1024 pixels. Supply exactly `width * height * 3` bytes of packed RGB8 in row-major order, with orientation already applied.
@@ -32,46 +36,46 @@ Cubic resizing keeps only four horizontally filtered rows at a time. For widths 
 
 On multicore hosts, large inputs use up to four threads for blur and resizing. Independent rows of frequency tiles run on up to three threads. These stages run in sequence, with one worker on single-CPU hosts.
 
-## Implementation notes
+## Performance
 
-At 512×512 the Gaussian output already has the target size. The current implementation stores rotation factors contiguously and skips final inverse FFT groups whose rows will never be read. The last tile row has only 48 populated rows including its halo, so the forward transform supplies the remaining 208 zeros directly. These changes keep the refinement threshold, order of operations and rounding of every requested result. For widths that are not multiples of 128, the resize precomputes one position and four weights per output column. Replicating the two edge pixels lets it read four adjacent samples with a single bounds check. This table costs 10 KiB per active resize strip and is skipped for 512×512.
+Times are medians per call. **Time vs. reference** shows the percentage of time saved or added. **Speedup** is reference time divided by Rust time. Values above 1× favor Rust.
 
-### Lossless index storage
+### `hash` vs. OpenCV 5.1.0 IPP AVX2
 
-An index can store each 144-digit hexadecimal value as 72 bytes, halving the payload. Keep the original byte order and restore leading zeros when formatting the string. Round-trip checks recovered every tested value. This is an optional storage format. The public API and hashing cost are unchanged.
+| Input | Time vs. reference | Speedup | Rust (µs) | Reference (µs) |
+| --- | ---: | ---: | ---: | ---: |
+| 64×64 noise | **85.01% less** | 6.67× | 1,261.774 | 8,414.81 |
+| 128×96 noise | **58.30% less** | 2.40× | 2,207.106 | 5,293.445 |
+| 256×256 noise | **82.66% less** | 5.77× | 1,379.44 | 7,956.746 |
+| 512×512 noise | **81.34% less** | 5.36× | 1,493.815 | 8,006.199 |
+| 512×512 low contrast | **75.95% less** | 4.16× | 3,429.434 | 14,261.075 |
+| 512×512 pattern | **91.24% less** | 11.41× | 726.136 | 8,286.947 |
+| 512×512 photo | **72.25% less** | 3.60× | 1,467.802 | 5,289.163 |
+| 512×512 uniform | **43.82% less** | 1.78× | 3,045.776 | 5,421.754 |
+| 640×480 noise | **73.18% less** | 3.73× | 2,325.825 | 8,670.724 |
+| 737×933 noise | **35.46% less** | 1.55× | 4,241.914 | 6,572.045 |
+| 761×581 noise | **68.30% less** | 3.15× | 2,902.325 | 9,154.304 |
+| 1024×1024 noise | **54.48% less** | 2.20× | 5,400.541 | 11,863.74 |
 
-### Experimental trade-off
+<details>
+<summary>hash — latency, throughput, CPU, memory, allocations and I/O</summary>
 
-An isolated build skipped frequency refinement. At 512×512 it was 2.30× as fast on noise and 1.96× as fast on the flower photo, with no gain on the geometric pattern. It changed 150 of 349 stress-test signatures. Vertical stripes four and eight pixels wide, originally 54 bits apart, produced identical signatures.
+Each row uses 51 warm Rust calls and 21 reference calls. CPU is mean process time per call. Peak RSS includes the input, libraries and runtime. PSS counts a proportional share of resident pages. VM includes virtual reservations.
 
-Both builds ranked the source first for 139 of 156 edited queries against a gallery of 26 originals. Across 3,900 comparisons against other candidates, the correct source won 3,698 times with refinement and 3,691 without it. The small gallery and the observed collision rule out a claim of lossless perceptual performance. The public API retains the refinement step and provides no approximate mode.
-
-## Performance and resource use
-
-The v7 run checked all 12 cases below against freshly executed references and the v6 outputs. The v6 column gives the earlier Rust median for the same input. The two runs were independent, so changes between releases also reflect machine load.
-
-Tests used Rust 1.90.0 in release mode on Linux x86-64 with an Intel Xeon Platinum 8370C. Each process ran on one logical CPU. Different cases could run concurrently. Times are per call. Noise uses NumPy 2.3.5 with a fresh default_rng(51979) for each RGB size. The photo is the scikit-learn flower sample. Low contrast uses RGB values 126 through 128 with seed 81227. The pattern combines gradients, XOR and products of pixel coordinates. RGB to BGR conversion occurs before the OpenCV timer. Rust returns hexadecimal strings. The reference timing excludes conversion to hexadecimal.
-
-CPU is mean process time per call. Peak RSS includes the input, libraries and runtime. PSS counts a proportional share of resident pages. VM includes virtual reservations. Rust used one thread.
-
-### `hash` and OpenCV 5.1.0 IPP AVX2
-
-All 12 outputs matched. Rust had a lower median in 12 of 12 cases. Each row uses 51 warm Rust calls and 21 reference calls. A ratio above 1 favors Rust.
-
-| Input | v6 µs | v7 µs | v7 p95 µs | Ref µs | Ref p95 µs | Ref / Rust | Calls/s |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| 64×64 noise | 656.0 | 1261.8 | 1841.4 | 8414.8 | 12,609 | 6.669× | 792.5 |
-| 128×96 noise | 1571.4 | 2207.1 | 3987.6 | 5293.4 | 16,133 | 2.398× | 453.1 |
-| 256×256 noise | 1053.6 | 1379.4 | 2415.8 | 7956.7 | 10,906 | 5.768× | 724.9 |
-| 512×512 noise | 1376.4 | 1493.8 | 2320.7 | 8006.2 | 10,457 | 5.360× | 669.4 |
-| 512×512 low contrast | 2755.0 | 3429.4 | 4883.8 | 14,261 | 28,056 | 4.158× | 291.6 |
-| 512×512 pattern | 648.6 | 726.1 | 1027.7 | 8286.9 | 10,107 | 11.412× | 1377.2 |
-| 512×512 photo | 1127.0 | 1467.8 | 2448.1 | 5289.2 | 6848.6 | 3.603× | 681.3 |
-| 512×512 uniform | 2634.7 | 3045.8 | 4525.4 | 5421.8 | 8471.1 | 1.780× | 328.3 |
-| 640×480 noise | 2203.8 | 2325.8 | 4249.5 | 8670.7 | 10,144 | 3.728× | 430.0 |
-| 737×933 noise | 3057.1 | 4241.9 | 12,945 | 6572.0 | 7557.8 | 1.549× | 235.7 |
-| 761×581 noise | 2548.7 | 2902.3 | 4131.3 | 9154.3 | 14,504 | 3.154× | 344.6 |
-| 1024×1024 noise | 4644.6 | 5400.5 | 7718.8 | 11,864 | 15,688 | 2.197× | 185.2 |
+| Input | Rust p95 µs | Ref p95 µs | Rust calls/s |
+| --- | ---: | ---: | ---: |
+| 64×64 noise | 1841.4 | 12,609 | 792.5 |
+| 128×96 noise | 3987.6 | 16,133 | 453.1 |
+| 256×256 noise | 2415.8 | 10,906 | 724.9 |
+| 512×512 noise | 2320.7 | 10,457 | 669.4 |
+| 512×512 low contrast | 4883.8 | 28,056 | 291.6 |
+| 512×512 pattern | 1027.7 | 10,107 | 1377.2 |
+| 512×512 photo | 2448.1 | 6848.6 | 681.3 |
+| 512×512 uniform | 4525.4 | 8471.1 | 328.3 |
+| 640×480 noise | 4249.5 | 10,144 | 430.0 |
+| 737×933 noise | 12,945 | 7557.8 | 235.7 |
+| 761×581 noise | 4131.3 | 14,504 | 344.6 |
+| 1024×1024 noise | 7718.8 | 15,688 | 185.2 |
 
 | Input | CPU µs | Ref CPU µs | Peak RSS MiB | Ref RSS MiB | End PSS MiB | Peak VM MiB |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -87,9 +91,6 @@ All 12 outputs matched. Rust had a lower median in 12 of 12 cases. Each row uses
 | 737×933 noise | 7163.7 | 6676.5 | 6.62 | 50.48 | 4.72 | 11.54 |
 | 761×581 noise | 2859.9 | 10,602 | 5.03 | 48.78 | 4.29 | 10.64 |
 | 1024×1024 noise | 5395.6 | 11,884 | 8.22 | 53.41 | 5.70 | 14.22 |
-
-<details>
-<summary>Rust allocations, throughput and operating system counters</summary>
 
 Each heap column is in bytes. The allocation counts separate new allocations and reallocations. Growth sums requests plus positive resize increments. Output is live heap held by the returned value.
 
@@ -186,33 +187,25 @@ Each row uses 21 warm calls. Match compares the complete output against the sele
 <details>
 <summary>Measurement method</summary>
 
-The Rust timer covers the public call on in-memory input after five warm-ups. It excludes startup, input loading, result checks and destruction. First call reports one cold measurement. A separate CPU batch includes result destruction. Calls/s is the reciprocal of the median. The p95 column uses nearest rank.
+Tests used Rust 1.90.0 in release mode on Linux x86-64 with an Intel Xeon Platinum 8370C. Each process used one logical CPU. Different inputs could run concurrently.
 
-A separate Rust executable records live heap bytes above the pre-call baseline. The input, stack space and allocator overhead are excluded. All 11 warm allocation checks agreed. Exact agreement applies to the cases and reference versions shown.
+Noise uses NumPy 2.3.5 with a fresh default_rng(51979) for each RGB size. The photo is the scikit-learn flower sample. Low contrast uses RGB values 126 through 128 with seed 81227. The pattern combines gradients, XOR and products of pixel coordinates. RGB to BGR conversion occurs before the OpenCV timer. Rust returns hexadecimal strings. The reference timing excludes conversion to hexadecimal.
 
-</details>
+The Rust timer covers the public call on in-memory input after five warm-ups. It excludes startup, input loading, result checks and destruction. The CPU batch includes result destruction. Calls/s is the reciprocal of the median. The p95 column uses nearest rank.
 
-<details>
-<summary>Earlier optimization study · v1, v2 and v3</summary>
-
-The earlier study compared v1, v2 and v3 using 36 batches of 13 calls per implementation and input. These medians are in µs. Wins count batches with a lower median than the preceding Rust implementation. The earlier study used separate paired runs.
-
-| Input | First Rust | Previous Rust | Optimized Rust | OpenCV 5.1 | Time saved | Wins |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| 64×64 noise | 750.5 | 671.6 | 643.1 | 4146.8 | 4.25% | 32/36 |
-| 128×96 noise | 2067.4 | 2041.9 | 1671.7 | 3886.8 | 18.13% | 35/36 |
-| 256×256 noise | 1363.9 | 1221.8 | 1057.5 | 4174.3 | 13.45% | 28/36 |
-| 512×512 noise | 1599.8 | 1580.9 | 1351.3 | 4245.2 | 14.52% | 36/36 |
-| 512×512 low contrast | 3432.9 | 3424.7 | 2864.5 | 4471.2 | 16.36% | 36/36 |
-| 512×512 pattern | 647.6 | 649.7 | 629.2 | 4037.2 | 3.15% | 27/36 |
-| 512×512 photo | 1328.4 | 1321.5 | 1167.9 | 4112.1 | 11.62% | 32/36 |
-| 512×512 uniform | 3312.5 | 3359.0 | 2763.4 | 4371.2 | 17.73% | 35/36 |
-| 640×480 noise | 2838.5 | 2479.2 | 2185.2 | 4376.1 | 11.86% | 35/36 |
-| 737×933 noise | 3252.0 | 3424.5 | 3032.2 | 5338.9 | 11.45% | 36/36 |
-| 761×581 noise | 3074.1 | 2938.0 | 2513.1 | 4702.1 | 14.46% | 35/36 |
-| 1024×1024 noise | 5557.2 | 4810.5 | 4398.7 | 5486.8 | 8.56% | 31/36 |
+A separate Rust executable measures live heap bytes above the pre-call baseline. Input, stack space and allocator overhead are excluded. All 11 warm allocation checks agreed. Exact agreement applies to the inputs and reference profiles shown.
 
 </details>
+
+## Implementation notes
+
+At 512×512 the Gaussian output already has the target size. Rust stores rotation factors contiguously and skips inverse FFT groups whose rows the hash never reads. The last tile row contains 48 populated rows including its halo, so the forward transform supplies the remaining 208 zeros directly. These shortcuts preserve the order of operations and rounding for each comparison.
+
+For widths that are not multiples of 128, the resize precomputes one position and four weights per output column. Replicating the two edge pixels lets it read four adjacent samples with a single bounds check. The table costs 10 KiB per active resize strip.
+
+### Lossless index storage
+
+An index can store each 144-digit hexadecimal value as 72 bytes, halving the payload. Keep the original byte order and restore leading zeros when formatting the string.
 
 ## Development
 
@@ -224,4 +217,4 @@ Run `cargo test --all-features` with Rust 1.90 or later.
 
 ## Origin and license
 
-Original Rust implementation at revision `cf2593cf24a7f5633393ce2afda87690086749eb`. See [AGPL-3.0-or-later](https://github.com/3esmit/perceptual-marr-hildreth/blob/main/LICENSE).
+This Rust implementation is licensed under [AGPL-3.0-or-later](https://github.com/3esmit/rust-marr-hildreth/blob/main/LICENSE).
