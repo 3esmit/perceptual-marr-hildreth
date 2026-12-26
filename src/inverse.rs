@@ -1,5 +1,6 @@
 use crate::complex::{real_fft, Complex};
 use std::sync::LazyLock;
+#[multiversion::multiversion(targets("x86_64+avx2+fma"))]
 pub(crate) fn inverse(data: &[Complex; 129]) -> [f32; 256] {
     static TW: LazyLock<[Complex; 128]> = LazyLock::new(|| {
         std::array::from_fn(|i| {

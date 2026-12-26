@@ -154,6 +154,7 @@ pub(crate) fn short8(x: [Complex; 8]) -> [Complex; 8] {
         sub(d, h),
     ]
 }
+#[multiversion::multiversion(targets("x86_64+avx2+fma"))]
 pub(crate) fn real_fft(data: &mut [Complex; 128], inverse: bool) {
     static TW: LazyLock<[[Complex; 16]; 8]> = LazyLock::new(|| {
         std::array::from_fn(|i| {
@@ -187,13 +188,22 @@ pub(crate) fn real_fft(data: &mut [Complex; 128], inverse: bool) {
         conjugate(data);
     }
 }
-pub(crate) fn fft256(data: &mut [Complex; 256]) {
+#[multiversion::multiversion(targets("x86_64+avx2+fma"))]
+pub(crate) fn fft256<const SPARSE: bool>(data: &mut [Complex; 256]) {
     static TW: LazyLock<[[Complex; 16]; 16]> =
         LazyLock::new(|| std::array::from_fn(|i| std::array::from_fn(|j| twiddle(256, i * j))));
     let tw = &*TW;
     let mut z = [[[0.; 2]; 16]; 16];
     for i in 0..16 {
-        let y = sixteen(std::array::from_fn(|j| data[j * 16 + i]));
+        // The final tile has 32 useful rows and 16 halo rows. After
+        // gathering the stride-16 inputs only the first three are live.
+        let y = sixteen(std::array::from_fn(|j| {
+            if SPARSE && j >= 3 {
+                [0.; 2]
+            } else {
+                data[j * 16 + i]
+            }
+        }));
         for j in 0..16 {
             let [r, im] = y[j];
             let [c, s] = tw[i][j];
@@ -205,5 +215,19 @@ pub(crate) fn fft256(data: &mut [Complex; 256]) {
         for i in 0..16 {
             data[i * 16 + j] = f[i];
         }
+    }
+}
+
+#[test]
+fn zero_padded_column_matches_full_transform() {
+    let mut full = [[0.; 2]; 256];
+    for (i, slot) in full[..48].iter_mut().enumerate() {
+        *slot = [(i * 131 % 173) as f32, (i * 23 % 137) as f32];
+    }
+    let mut short = full;
+    fft256::<false>(&mut full);
+    fft256::<true>(&mut short);
+    for i in 0..256 {
+        assert_eq!(full[i].map(f32::to_bits), short[i].map(f32::to_bits));
     }
 }

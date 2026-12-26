@@ -17,9 +17,13 @@ pub(crate) fn reflect(i: isize, n: usize) -> usize {
 }
 
 fn blur(image: &Rgb<'_>) -> Vec<u8> {
-    let (w, h) = (image.width, image.height);
+    blur_rgb(image.pixels, image.width, image.height)
+}
+
+#[multiversion::multiversion(targets("x86_64+avx2+fma"))]
+fn blur_rgb(pixels: &[u8], w: usize, h: usize) -> Vec<u8> {
     let mut gray = vec![0u8; w * h];
-    for (dst, &[r, g, b]) in gray.iter_mut().zip(image.pixels.as_chunks::<3>().0) {
+    for (dst, &[r, g, b]) in gray.iter_mut().zip(pixels.as_chunks::<3>().0) {
         let [r, g, b] = [r, g, b].map(u32::from);
         *dst = ((9798 * r + 19235 * g + 3735 * b + 16384) >> 15) as u8;
     }
@@ -86,8 +90,39 @@ fn cubic(n: usize, fixed: bool) -> Vec<[(usize, f32); 4]> {
         .collect()
 }
 
+// When each group of four output pixels advances an integral number
+// of source columns the cubic phases repeat every four positions.
+#[inline(always)]
+fn phase4<const STEP: usize>(padded: &[u8], phases: &[[f32; 4]; 4], out: &mut [f32; SIDE]) {
+    for (x, dst) in out.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+        let start = STEP * x;
+        let samples = &padded[start..start + STEP + 4];
+        for i in 0..4 {
+            // The first tap is floor((i + 0.5) * STEP / 4 - 0.5) - 1.
+            // The two replicated pixels on the left add two to its index.
+            let j = ((2 * i + 1) * STEP + 4) / 8;
+            let [a, b, c, d] = phases[i];
+            dst[i] = (f32::from(samples[j]) * a + f32::from(samples[j + 1]) * b)
+                + (f32::from(samples[j + 2]) * c + f32::from(samples[j + 3]) * d);
+        }
+    }
+}
+
 type Taps = [(usize, f32); 4];
 
+// Two copies of each endpoint make even the clamped taps contiguous.
+// When the third tap is zero the stencil starts at the first padding
+// byte. Otherwise its start is one byte before the padded second tap.
+// For width one, all four samples are identical at either offset.
+fn padded_start(col: &Taps) -> u16 {
+    if col[2].0 == 0 {
+        0
+    } else {
+        (col[1].0 + 1) as u16
+    }
+}
+
+#[multiversion::multiversion(targets("x86_64+avx2+fma"))]
 fn resize_rows(src: &[u8], w: usize, offset: usize, ys: &[Taps], dst: &mut [u8]) {
     let h = src.len() / w;
     // When an axis cannot fit all four taps, OpenCV falls back to
@@ -100,42 +135,69 @@ fn resize_rows(src: &[u8], w: usize, offset: usize, ys: &[Taps], dst: &mut [u8])
     } else {
         xs.iter().take_while(|col| border(col)).count()
     };
-    let mut tmp = vec![[0.0f32; SIDE]; h];
-    if w == 2 * SIDE {
-        // The scanner's 1024-wide thumbnails always land on half pixels.
-        // The exact cubic weights are [-3, 19, 19, -3] / 32.
-        let mut padded = [0u8; 2 * SIDE + 2];
-        for (row, out) in src.chunks_exact(w).zip(&mut tmp) {
-            padded[0] = row[0];
-            padded[1..=w].copy_from_slice(row);
-            padded[w + 1] = row[w - 1];
-            for (x, sample) in out.iter_mut().enumerate() {
-                let i = 2 * x;
-                let inner = i16::from(padded[i + 1]) + i16::from(padded[i + 2]);
-                let outer = i16::from(padded[i]) + i16::from(padded[i + 3]);
-                *sample = f32::from(19 * inner - 3 * outer) / 32.0;
-            }
-        }
+    // Only the four rows of the current cubic stencil are live. Replicated
+    // edge taps reference the same row. Each source row is processed once.
+    let mut tmp = [[0.0f32; SIDE]; 4];
+    let mut next = 0;
+    let mut padded = [0u8; 2 * SIDE + 4];
+    let runs: Vec<_> = if w.is_multiple_of(SIDE / 4) {
+        Vec::new()
     } else {
-        for (row, out) in src.chunks_exact(w).zip(&mut tmp) {
-            for (sample, col) in out.iter_mut().zip(&xs) {
-                let [a, b, c, d] = col.map(|(x, weight)| f32::from(row[x]) * weight);
-                *sample = (a + b) + (c + d);
-            }
-            // The grayscale resize kernel consumes four interior columns
-            // at a time. A two-column remainder adds alternating taps
-            // first. This only matters near an exact half-byte tie.
-            if margin % 2 == 1 {
-                for x in SIDE - margin - 2..SIDE - margin {
-                    let [a, b, c, d] = xs[x].map(|(i, weight)| f32::from(row[i]) * weight);
-                    out[x] = (a + c) + (b + d);
+        xs.iter()
+            .map(|col| (padded_start(col), col.map(|(_, weight)| weight)))
+            .collect()
+    };
+    let phases = std::array::from_fn(|i| xs[i].map(|(_, t)| t));
+    for (out, taps) in dst.chunks_exact_mut(SIDE).zip(ys) {
+        let row = taps.map(|(i, weight)| (i - offset, weight));
+        while next <= row[3].0 {
+            let input = &src[next * w..][..w];
+            let horizontal = &mut tmp[next % 4];
+            next += 1;
+            if w == 2 * SIDE {
+                padded[0] = input[0];
+                padded[1..=w].copy_from_slice(input);
+                padded[w + 1] = input[w - 1];
+                for (x, sample) in horizontal.iter_mut().enumerate() {
+                    let i = 2 * x;
+                    let inner = i16::from(padded[i + 1]) + i16::from(padded[i + 2]);
+                    let outer = i16::from(padded[i]) + i16::from(padded[i + 3]);
+                    *sample = f32::from(19 * inner - 3 * outer) / 32.0;
+                }
+            } else {
+                padded[..2].fill(input[0]);
+                padded[2..w + 2].copy_from_slice(input);
+                padded[w + 2..w + 4].fill(input[w - 1]);
+                if w.is_multiple_of(SIDE / 4) {
+                    match w / (SIDE / 4) {
+                        1 => phase4::<1>(&padded, &phases, horizontal),
+                        2 => phase4::<2>(&padded, &phases, horizontal),
+                        3 => phase4::<3>(&padded, &phases, horizontal),
+                        4 => phase4::<4>(&padded, &phases, horizontal),
+                        5 => phase4::<5>(&padded, &phases, horizontal),
+                        6 => phase4::<6>(&padded, &phases, horizontal),
+                        7 => phase4::<7>(&padded, &phases, horizontal),
+                        _ => unreachable!(),
+                    }
+                } else {
+                    for (sample, &(start, [a, b, c, d])) in horizontal.iter_mut().zip(&runs) {
+                        let start = usize::from(start);
+                        let p = &padded[start..start + 4];
+                        *sample = (f32::from(p[0]) * a + f32::from(p[1]) * b)
+                            + (f32::from(p[2]) * c + f32::from(p[3]) * d);
+                    }
+                }
+                // OpenCV adds alternating taps first for the last two
+                // columns when the interior width is not divisible by four.
+                if margin % 2 == 1 {
+                    for x in SIDE - margin - 2..SIDE - margin {
+                        let [a, b, c, d] = xs[x].map(|(i, weight)| f32::from(input[i]) * weight);
+                        horizontal[x] = (a + c) + (b + d);
+                    }
                 }
             }
         }
-    }
-    for (out, taps) in dst.chunks_exact_mut(SIDE).zip(ys) {
-        let row = taps.map(|(i, weight)| (i - offset, weight));
-        let [(a, wa), (b, wb), (c, wc), (d, wd)] = row.map(|(y, weight)| (&tmp[y], weight));
+        let [(a, wa), (b, wb), (c, wc), (d, wd)] = row.map(|(y, weight)| (&tmp[y % 4], weight));
         if fixed {
             for (x, pixel) in out.iter_mut().enumerate() {
                 let v = a[x] * wa + (b[x] * wb + (c[x] * wc + d[x] * wd));
@@ -232,6 +294,7 @@ fn rounded_byte(v: f32) -> u8 {
     (v.clamp(0.0, 255.0) + 8_388_608.0).to_bits() as u8
 }
 
+#[multiversion::multiversion(targets("x86_64+avx2+fma"))]
 fn equalize(data: &mut [u8]) {
     // Independent counters avoid a long dependency chain on flat fields.
     let mut bins = [[0u32; 256]; 4];
@@ -273,14 +336,16 @@ pub(crate) fn mh_kernel() -> &'static [f32; 17 * 17] {
 }
 
 // Combine the 17x17 filter with the 16x16 sum before applying it. This
-// produces one 32x32 dot product per used block instead of 256 convolutions.
-fn block_kernel() -> [[f64; 32]; 32] {
-    let mut kernel = [[0.0; 32]; 32];
-    for y in 0..17 {
-        for x in 0..17 {
-            let weight = f64::from(mh_kernel()[y * 17 + x]);
-            for row in &mut kernel[y..y + 16] {
-                for v in &mut row[x..x + 16] {
+// gives a symmetric 32x32 kernel. Its upper-left quadrant consists of
+// prefix sums of the original weights, mirrored on both axes at use time.
+fn block_kernel() -> [[f64; 16]; 16] {
+    let mut kernel = [[0.0; 16]; 16];
+    let filter = mh_kernel();
+    for y in 0..16 {
+        for x in 0..16 {
+            let weight = f64::from(filter[y * 17 + x]);
+            for row in &mut kernel[y..] {
+                for v in &mut row[x..] {
                     *v += weight;
                 }
             }
@@ -297,19 +362,28 @@ pub fn hash(image: &Rgb<'_>) -> Vec<String> {
     pack_blocks(|x, y| std::array::from_fn(|dy| blocks[y + dy][x]))
 }
 
+#[multiversion::multiversion(targets("x86_64+avx2+fma"))]
 fn direct(data: &[u8]) -> crate::frequency::Blocks {
-    static KERNEL: OnceLock<[[f64; 32]; 32]> = OnceLock::new();
+    static KERNEL: OnceLock<[[f64; 16]; 16]> = OnceLock::new();
     let kernel = KERNEL.get_or_init(block_kernel);
     let mut blocks = [[0.; 31]; 31];
-    let mut row = [0u8; SIDE + 8];
+    // Each block dot product is symmetric both horizontally and vertically.
+    // Add reflected byte pairs before weighting to save three quarters of
+    // the multiplications. Four pixels sum to at most 1020, exact in u16.
+    let mut row = [0u16; SIDE + 8];
     for (y, out) in blocks.iter_mut().enumerate() {
         if y % 4 == 3 {
             continue;
         }
-        let mut acc = [[0.; 4]; 31];
+        let mut acc = [[0.; 8]; 31];
         for (j, weights) in kernel.iter().enumerate() {
-            let start = SIDE * (y * 16 + j).abs_diff(8);
-            row[8..].copy_from_slice(&data[start..start + SIDE]);
+            let top = SIDE * (y * 16 + j).abs_diff(8);
+            let bottom = SIDE * (y * 16 + 23 - j);
+            let upper = &data[top..top + SIDE];
+            let lower = &data[bottom..bottom + SIDE];
+            for n in 0..SIDE {
+                row[n + 8] = u16::from(upper[n]) + u16::from(lower[n]);
+            }
             for n in 0..8 {
                 row[n] = row[16 - n];
             }
@@ -318,8 +392,9 @@ fn direct(data: &[u8]) -> crate::frequency::Blocks {
                     continue;
                 }
                 let part = &row[x * 16..x * 16 + 32];
-                for (i, &sample) in part.iter().enumerate() {
-                    sum[i % 4] += f64::from(sample) * weights[i];
+                for i in 0..16 {
+                    let four = part[i] + part[31 - i];
+                    sum[i % 8] += f64::from(four) * weights[i];
                 }
             }
         }
@@ -341,6 +416,32 @@ fn pack_blocks(column: impl Fn(usize, usize) -> [f32; 3]) -> Vec<String> {
         }
     }
     vec![pack_hex(bits)]
+}
+
+#[test]
+fn folded_blocks_match_individual_spatial_convolutions() {
+    let data: Vec<_> = (0..SIDE * SIDE)
+        .map(|i| ((i * 73) ^ (i / SIDE * 117) ^ (i / 11)) as u8)
+        .collect();
+    let blocks = direct(&data);
+    let filter = mh_kernel();
+    // Check the top and left reflections, an interior block, and the
+    // last sampled corner against the unfused 17×17 spatial operation.
+    for (x, y) in [(0, 0), (6, 0), (0, 8), (9, 14), (30, 30)] {
+        let mut sum = 0.0;
+        for dy in 0..16 {
+            for dx in 0..16 {
+                for (j, row) in filter.chunks_exact(17).enumerate() {
+                    let sy = reflect((16 * y + dy + j) as isize - 8, SIDE);
+                    for (i, &weight) in row.iter().enumerate() {
+                        let sx = reflect((16 * x + dx + i) as isize - 8, SIDE);
+                        sum += f64::from(data[sy * SIDE + sx]) * f64::from(weight);
+                    }
+                }
+            }
+        }
+        assert_eq!(blocks[y][x], sum as f32);
+    }
 }
 
 #[test]
@@ -517,4 +618,38 @@ fn grayscale_two_column_remainder_rounds_half_to_even() {
     // Last two interior columns for width 21 are 473 and 474. Summing
     // adjacent taps here would produce 69.499985 instead of 69.5.
     assert_eq!(resize(src, 21, 23)[243 * SIDE + 473], 70);
+}
+
+#[test]
+fn repeated_horizontal_phases_match_general_cubic_taps() {
+    for step in 1..8 {
+        let width = step * (SIDE / 4);
+        let row: Vec<_> = (0..width).map(|x| ((x * 37) ^ (x / 13)) as u8).collect();
+        let dst = resize(row.repeat(SIDE), width, SIDE);
+        // At unit vertical scale the output is just the cubic sample
+        // across the source row, including both replicated borders.
+        for (x, taps) in cubic(width, false).iter().enumerate() {
+            let sample = taps
+                .iter()
+                .map(|&(i, weight)| f32::from(row[i]) * weight)
+                .sum::<f32>();
+            assert_eq!(
+                dst[SIDE * 256 + x],
+                rounded_byte(sample),
+                "width {width}, column {x}"
+            );
+        }
+    }
+}
+
+#[test]
+fn padded_windows_reproduce_every_clamped_tap() {
+    for width in 1..=2 * SIDE {
+        for col in cubic(width, width < 4) {
+            let start = usize::from(padded_start(&col));
+            assert!(start + 4 <= width + 4);
+            let actual = std::array::from_fn(|j| (start + j).saturating_sub(2).min(width - 1));
+            assert_eq!(actual, col.map(|(index, _)| index), "width {width}");
+        }
+    }
 }
