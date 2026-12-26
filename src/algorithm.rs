@@ -95,6 +95,11 @@ fn resize_rows(src: &[u8], w: usize, offset: usize, ys: &[Taps], dst: &mut [u8])
     let fixed = w.min(h) < 4;
     let xs = cubic(w, fixed);
     let border = |taps: &[(usize, f32); 4]| taps[0].0 == taps[1].0 || taps[2].0 == taps[3].0;
+    let margin = if fixed {
+        0
+    } else {
+        xs.iter().take_while(|col| border(col)).count()
+    };
     let mut tmp = vec![[0.0f32; SIDE]; h];
     if w == 2 * SIDE {
         // The scanner's 1024-wide thumbnails always land on half pixels.
@@ -117,13 +122,17 @@ fn resize_rows(src: &[u8], w: usize, offset: usize, ys: &[Taps], dst: &mut [u8])
                 let [a, b, c, d] = col.map(|(x, weight)| f32::from(row[x]) * weight);
                 *sample = (a + b) + (c + d);
             }
+            // The grayscale resize kernel consumes four interior columns
+            // at a time. A two-column remainder adds alternating taps
+            // first. This only matters near an exact half-byte tie.
+            if margin % 2 == 1 {
+                for x in SIDE - margin - 2..SIDE - margin {
+                    let [a, b, c, d] = xs[x].map(|(i, weight)| f32::from(row[i]) * weight);
+                    out[x] = (a + c) + (b + d);
+                }
+            }
         }
     }
-    let margin = if fixed {
-        0
-    } else {
-        xs.iter().take_while(|col| border(col)).count()
-    };
     for (out, taps) in dst.chunks_exact_mut(SIDE).zip(ys) {
         let row = taps.map(|(i, weight)| (i - offset, weight));
         let [(a, wa), (b, wb), (c, wc), (d, wd)] = row.map(|(y, weight)| (&tmp[y], weight));
@@ -497,4 +506,15 @@ fn strip_boundaries_match_full_frame_blur_and_resize() {
         };
         assert_eq!(prepare(&image), resize(blur(&image), width, height));
     }
+}
+
+#[test]
+fn grayscale_two_column_remainder_rounds_half_to_even() {
+    let mut src = vec![69; 21 * 23];
+    for j in 0..3 {
+        src[(9 + j) * 21 + 18 + j..(10 + j) * 21].fill(70);
+    }
+    // Last two interior columns for width 21 are 473 and 474. Summing
+    // adjacent taps here would produce 69.499985 instead of 69.5.
+    assert_eq!(resize(src, 21, 23)[243 * SIDE + 473], 70);
 }
