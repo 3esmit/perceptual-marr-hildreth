@@ -86,10 +86,10 @@ fn cubic(n: usize, fixed: bool) -> Vec<[(usize, f32); 4]> {
         .collect()
 }
 
-fn resize(src: Vec<u8>, w: usize, h: usize) -> Vec<u8> {
-    if w == SIDE && h == SIDE {
-        return src;
-    }
+type Taps = [(usize, f32); 4];
+
+fn resize_rows(src: &[u8], w: usize, offset: usize, ys: &[Taps], dst: &mut [u8]) {
+    let h = src.len() / w;
     // When an axis cannot fit all four taps, OpenCV falls back to
     // the generic byte resize path with 11 fractional bits per weight.
     let fixed = w.min(h) < 4;
@@ -124,8 +124,8 @@ fn resize(src: Vec<u8>, w: usize, h: usize) -> Vec<u8> {
     } else {
         xs.iter().take_while(|col| border(col)).count()
     };
-    let mut dst = vec![0; SIDE * SIDE];
-    for (out, row) in dst.chunks_exact_mut(SIDE).zip(cubic(h, fixed)) {
+    for (out, taps) in dst.chunks_exact_mut(SIDE).zip(ys) {
+        let row = taps.map(|(i, weight)| (i - offset, weight));
         let [(a, wa), (b, wb), (c, wc), (d, wd)] = row.map(|(y, weight)| (&tmp[y], weight));
         if fixed {
             for (x, pixel) in out.iter_mut().enumerate() {
@@ -162,6 +162,57 @@ fn resize(src: Vec<u8>, w: usize, h: usize) -> Vec<u8> {
             let bd = horizontal(1) * wb + horizontal(3) * wd;
             out[x] = rounded_byte(ac + bd);
         }
+    }
+}
+
+fn resize(src: Vec<u8>, w: usize, h: usize) -> Vec<u8> {
+    let mut dst = vec![0; SIDE * SIDE];
+    resize_rows(&src, w, 0, &cubic(h, w.min(h) < 4), &mut dst);
+    dst
+}
+
+fn prepare(image: &Rgb<'_>) -> Vec<u8> {
+    let (w, h) = (image.width, image.height);
+    if w == SIDE && h == SIDE {
+        return blur(image);
+    }
+    if w * h < 160_000 || crate::threads() == 1 {
+        return resize(blur(image), w, h);
+    }
+    let ys = cubic(h, false);
+    let mut dst = vec![0; SIDE * SIDE];
+
+    // Split the output into horizontal strips. Keep the three extra input
+    // rows on each side needed by the Gaussian blur, so only actual image
+    // borders are reflected. All interpolation coordinates remain global.
+    let strip = |i: usize, out: &mut [u8]| {
+        let taps = &ys[i..i + out.len() / SIDE];
+        let first = taps[0][0].0.saturating_sub(3);
+        let end = (taps[taps.len() - 1][3].0 + 4).min(h);
+        let slice = Rgb {
+            width: w,
+            height: end - first,
+            pixels: &image.pixels[3 * w * first..3 * w * end],
+        };
+        resize_rows(&blur(&slice), w, first, taps, out);
+    };
+    let result = std::thread::scope(|scope| {
+        let rows = if w * h >= 450_000 && crate::threads() >= 4 {
+            128
+        } else {
+            256
+        };
+        let mut parts = dst.chunks_mut(SIDE * rows);
+        let head = parts.next().unwrap();
+        for (i, part) in parts.enumerate() {
+            std::thread::Builder::new().spawn_scoped(scope, move || strip((i + 1) * rows, part))?;
+        }
+        strip(0, head);
+        Ok::<_, std::io::Error>(())
+    });
+    if result.is_err() {
+        // Fall back to one strip if the host could not create a thread.
+        strip(0, &mut dst);
     }
     dst
 }
@@ -230,7 +281,7 @@ fn block_kernel() -> [[f64; 32]; 32] {
 }
 
 pub fn hash(image: &Rgb<'_>) -> Vec<String> {
-    let mut data = resize(blur(image), image.width, image.height);
+    let mut data = prepare(image);
     equalize(&mut data);
     let mut blocks = direct(&data);
     crate::frequency::refine(&data, &mut blocks);
@@ -431,4 +482,19 @@ fn matches_opencv_on_asymmetric_rgb() {
             "3b664eca9ad964ed193b727b6e6cd96484c4ed99236748c9"
         )]
     );
+}
+
+#[test]
+fn strip_boundaries_match_full_frame_blur_and_resize() {
+    for (width, height) in [(611, 397), (701, 801), (1024, 768)] {
+        let pixels: Vec<_> = (0..width * height * 3)
+            .map(|i| (i * 73 + i / 31) as u8)
+            .collect();
+        let image = Rgb {
+            width,
+            height,
+            pixels: &pixels,
+        };
+        assert_eq!(prepare(&image), resize(blur(&image), width, height));
+    }
 }

@@ -132,51 +132,94 @@ pub(crate) fn refine(src: &[u8], blocks: &mut Blocks) {
 }
 
 fn apply(src: &[u8], blocks: &mut Blocks, pending: Requests) {
-    let mut rows = vec![[[0.; 2]; 129]; N];
-    for (ty, tiles) in pending.into_iter().enumerate() {
-        let y = ty * VALID;
-        let h = (SIDE - y).min(VALID);
-        for (tx, mask) in tiles.into_iter().enumerate() {
-            if mask == 0 {
+    // Each 240-pixel tile row owns fifteen consecutive block rows. Leave
+    // one active row for the calling thread and skip empty rows entirely.
+    let active = pending.iter().filter(|&&mask| mask != [0; 3]).count();
+    let mut workers = active.min(crate::threads());
+    let missing = std::thread::scope(|scope| {
+        for (ty, (rows, masks)) in blocks.chunks_mut(15).zip(pending).enumerate() {
+            if masks == [0; 3] {
                 continue;
             }
-            let x = tx * VALID;
-            let w = (SIDE - x).min(VALID);
-            let mut previous = &[][..];
-            for i in 0..h + 16 {
-                let src_y = crate::algorithm::reflect((y + i) as isize - 8, SIDE);
-                let line = &src[src_y * SIDE..(src_y + 1) * SIDE];
-                if line == previous {
-                    rows[i] = rows[i - 1];
-                    continue;
+            if workers > 1 {
+                if std::thread::Builder::new()
+                    .spawn_scoped(scope, move || apply_row(src, rows, ty, masks))
+                    .is_err()
+                {
+                    return Some(ty);
                 }
-                previous = line;
-                let mut a = [0.; N];
-                for (j, v) in a.iter_mut().take(w + 16).enumerate() {
-                    let src_x = crate::algorithm::reflect((x + j) as isize - 8, SIDE);
-                    *v = f32::from(line[src_x]);
-                }
-                rows[i] = forward(&a);
+                workers -= 1;
+            } else {
+                apply_row(src, rows, ty, masks);
             }
-            rows[h + 16..].fill([[0.; 2]; 129]);
-            transform(&mut rows);
-            // Only materialize inverse rows needed by a close comparison.
-            let mut needed = mask;
-            while needed != 0 {
-                let index = needed.trailing_zeros() as usize;
-                needed &= needed - 1;
-                let mut sums = [0.; 15];
-                for row in &rows[index * 16..(index + 1) * 16] {
-                    let samples = inverse(row);
-                    for (sum, chunk) in sums.iter_mut().zip(samples[..w].chunks_exact(16)) {
-                        for &sample in chunk {
-                            *sum += f64::from(sample);
-                        }
+        }
+        None
+    });
+    if let Some(start) = missing {
+        for (ty, (rows, masks)) in blocks.chunks_mut(15).zip(pending).enumerate().skip(start) {
+            apply_row(src, rows, ty, masks);
+        }
+    }
+}
+
+fn apply_row(src: &[u8], blocks: &mut [[f32; 31]], ty: usize, tiles: [u16; 3]) {
+    let mut rows = vec![[[0.; 2]; 129]; N];
+    let y = ty * VALID;
+    let h = (SIDE - y).min(VALID);
+    for (tx, mask) in tiles.into_iter().enumerate() {
+        if mask == 0 {
+            continue;
+        }
+        let x = tx * VALID;
+        let w = (SIDE - x).min(VALID);
+        // Load the contiguous portion of each row in one pass, then
+        // mirror just the halo at either edge (without repeating the
+        // endpoint). The rest of the short last tile stays zero.
+        let x0 = x.saturating_sub(8);
+        let x1 = (x + w + 8).min(SIDE);
+        let left = if x == 0 { 8 } else { 0 };
+        let mut previous = &[][..];
+        let mut a = [0.; N];
+        for i in 0..h + 16 {
+            let y0 = crate::algorithm::reflect((y + i) as isize - 8, SIDE) * SIDE;
+            let line = &src[y0 + x0..y0 + x1];
+            if line == previous {
+                rows[i] = rows[i - 1];
+                continue;
+            }
+            previous = line;
+            for (v, &pixel) in a[left..].iter_mut().zip(line) {
+                *v = f32::from(pixel);
+            }
+            if x == 0 {
+                for j in 0..8 {
+                    a[j] = a[16 - j];
+                }
+            } else if x + w == SIDE {
+                for j in 0..8 {
+                    a[w + 8 + j] = a[w + 6 - j];
+                }
+            }
+            rows[i] = forward(&a);
+        }
+        rows[h + 16..].fill([[0.; 2]; 129]);
+        transform(&mut rows);
+        // Only materialize inverse rows needed by a close comparison.
+        let mut needed = mask;
+        while needed != 0 {
+            let index = needed.trailing_zeros() as usize;
+            needed &= needed - 1;
+            let mut sums = [0.; 15];
+            for row in &rows[index * 16..(index + 1) * 16] {
+                let samples = inverse(row);
+                for (sum, chunk) in sums.iter_mut().zip(samples[..w].chunks_exact(16)) {
+                    for &sample in chunk {
+                        *sum += f64::from(sample);
                     }
                 }
-                for (value, sum) in blocks[ty * 15 + index][tx * 15..].iter_mut().zip(sums) {
-                    *value = sum as f32;
-                }
+            }
+            for (value, sum) in blocks[index][tx * 15..].iter_mut().zip(sums) {
+                *value = sum as f32;
             }
         }
     }

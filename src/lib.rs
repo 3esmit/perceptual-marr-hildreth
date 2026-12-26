@@ -10,6 +10,17 @@ mod inverse;
 mod real;
 mod scaled;
 
+// Query the host's CPU quota only once per process. Neither the image
+// preparation nor the tile refinement needs more than four workers.
+fn threads() -> usize {
+    static THREADS: std::sync::LazyLock<usize> = std::sync::LazyLock::new(|| {
+        std::thread::available_parallelism()
+            .map_or(1, usize::from)
+            .min(4)
+    });
+    *THREADS
+}
+
 /// Fingerprint a packed RGB8 image with 1 to 1024 pixels on each axis.
 ///
 /// The entire calculation runs in Rust. Close comparisons use a tiled

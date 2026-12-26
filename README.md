@@ -28,6 +28,8 @@ The default `hash` path runs entirely in Rust. Its reference is OpenCV 5.1 with 
 
 A small rounding change before a comparison can flip bits, especially on uniform regions. The implementation first evaluates each block using a combined spatial kernel. For close comparisons it recomputes the affected neighborhoods in overlapping 256×256 frequency tiles, including the zero padding at the right and bottom. The real rows and complex columns preserve the order of single-precision operations. Blocks sum the rounded samples in double precision.
 
+On multicore hosts, large inputs use up to four threads for blur and resizing. Independent rows of frequency tiles run on up to three threads. These stages run in sequence, with one worker on single-CPU hosts.
+
 ## Development
 
 Run `cargo test --all-features` with Rust 1.90 or later. This library can be built and used independently of PhotoPrism.
