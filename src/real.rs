@@ -14,6 +14,7 @@ static WEIGHTS: LazyLock<[Complex; 64]> = LazyLock::new(|| {
     })
 });
 
+#[multiversion::multiversion(targets("x86_64+avx2+fma"))]
 pub(crate) fn forward(data: &[f32; 256]) -> [Complex; 129] {
     let mut packed = std::array::from_fn(|i| [data[2 * i], data[2 * i + 1]]);
     real_fft(&mut packed, false);

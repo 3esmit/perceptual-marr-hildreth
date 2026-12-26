@@ -8,4 +8,5 @@ license = "AGPL-3.0-or-later"
 repository = "https://github.com/3esmit/perceptual-marr-hildreth"
 
 [dependencies]
+multiversion = "=0.8.1"
 perceptual-core = { git = "https://github.com/3esmit/perceptual-core.git", rev = "995938f8dbbf4dccb1b945a9b8704f1573a644f1" }

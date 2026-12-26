@@ -24,7 +24,7 @@ fn kernel() -> Vec<Col> {
     (0..129)
         .map(|i| {
             let mut col = std::array::from_fn(|j| rows[j][i]);
-            fft256(&mut col);
+            fft256::<false>(&mut col);
             for [r, i] in &mut col {
                 *r *= 1. / 65536.;
                 *i *= 1. / 65536.;
@@ -34,11 +34,16 @@ fn kernel() -> Vec<Col> {
         .collect()
 }
 
-fn transform(rows: &mut [Row]) {
+#[multiversion::multiversion(targets("x86_64+avx2+fma"))]
+fn transform(rows: &mut [Row], mask: u16, sparse: bool) {
     static KERNEL: LazyLock<Vec<Col>> = LazyLock::new(kernel);
     for (x, factors) in KERNEL.iter().enumerate() {
         let mut col = std::array::from_fn(|j| rows[j][x]);
-        fft256(&mut col);
+        if sparse {
+            fft256::<true>(&mut col);
+        } else {
+            fft256::<false>(&mut col);
+        }
         for ([r, i], [c, s]) in col.iter_mut().zip(factors) {
             let [a, b] = [f64::from(*r), f64::from(*i)];
             let [c, s] = [f64::from(*c), f64::from(*s)];
@@ -53,14 +58,25 @@ fn transform(rows: &mut [Row]) {
                 col[y] = [r, -i];
             }
         }
-        crate::scaled::inverse(&mut col);
-        for (row, mut v) in rows.iter_mut().zip(col) {
-            // The two real-only bins discard any imaginary roundoff before
-            // recovering the real row from the packed spectrum.
-            if x == 0 || x == 128 {
-                v[1] = 0.;
+        crate::scaled::inverse(&mut col, mask);
+        // Only these block rows feed the real inverse below. Each
+        // column is independent, so the remaining rows can stay packed.
+        let mut left = mask;
+        while left != 0 {
+            let k = left.trailing_zeros() as usize;
+            left &= left - 1;
+            let start = k * 16;
+            for (row, mut v) in rows[start..start + 16]
+                .iter_mut()
+                .zip(col[start..start + 16].iter().copied())
+            {
+                // The two real-only bins discard any imaginary roundoff before
+                // recovering the real row from the packed spectrum.
+                if x == 0 || x == 128 {
+                    v[1] = 0.;
+                }
+                row[x] = v;
             }
-            row[x] = v;
         }
     }
 }
@@ -73,6 +89,7 @@ type Requests = [[u16; 3]; 3];
 // Cauchy-Schwarz bounds its effect on a 16×16 sum by 16 times the L2
 // error. Use the actual energy of each zero-padded tile and round the
 // 17×17 kernel's absolute sum (1.447e9) upward.
+#[multiversion::multiversion(targets("x86_64+avx2+fma"))]
 fn bounds(src: &[u8]) -> [[f32; 3]; 3] {
     std::array::from_fn(|ty| {
         std::array::from_fn(|tx| {
@@ -162,6 +179,7 @@ fn apply(src: &[u8], blocks: &mut Blocks, pending: Requests) {
     }
 }
 
+#[multiversion::multiversion(targets("x86_64+avx2+fma"))]
 fn apply_row(src: &[u8], blocks: &mut [[f32; 31]], ty: usize, tiles: [u16; 3]) {
     let mut rows = vec![[[0.; 2]; 129]; N];
     let y = ty * VALID;
@@ -203,7 +221,7 @@ fn apply_row(src: &[u8], blocks: &mut [[f32; 31]], ty: usize, tiles: [u16; 3]) {
             rows[i] = forward(&a);
         }
         rows[h + 16..].fill([[0.; 2]; 129]);
-        transform(&mut rows);
+        transform(&mut rows, mask, h == 32);
         // Only materialize inverse rows needed by a close comparison.
         let mut needed = mask;
         while needed != 0 {
