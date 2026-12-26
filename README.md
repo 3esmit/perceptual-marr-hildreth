@@ -4,7 +4,11 @@ Version 0.1.0
 
 OpenCV-style Marr–Hildreth image hashing in Rust with a 576-bit fingerprint.
 
-[**Benchmark results**](#performance) · **1.55× to 11.41× speedup** over the reference across 12 inputs. Rust used **35.46% to 91.24% less time** per call. All 12 outputs matched.
+| Reference | Median time saved | Speedup range | Rust faster | Exact matches |
+| --- | ---: | ---: | ---: | ---: |
+| OpenCV 5.1.0 IPP AVX2 | **72.71%** | 1.55×–11.41× | 12/12 | 12/12 |
+
+Each case counts equally in the median. [See per-input timings and resource use](#performance).
 
 ## Usage
 
@@ -38,7 +42,7 @@ On multicore hosts, large inputs use up to four threads for blur and resizing. I
 
 ## Performance
 
-Times are medians per call. **Time vs. reference** shows the percentage of time saved or added. **Speedup** is reference time divided by Rust time. Values above 1× favor Rust.
+Times are medians per call. Time saved is the difference between the reference and Rust times divided by the reference time. Speedup is the reference time divided by the Rust time. Values above 1× favor Rust.
 
 ### `hash` vs. OpenCV 5.1.0 IPP AVX2
 
