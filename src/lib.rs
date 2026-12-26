@@ -4,13 +4,16 @@
 pub use perceptual_core::Rgb;
 
 mod algorithm;
-
-pub use algorithm::hash_with_filter;
+mod complex;
+mod frequency;
+mod inverse;
+mod real;
+mod scaled;
 
 /// Fingerprint a packed RGB8 image with 1 to 1024 pixels on each axis.
 ///
-/// This standalone path combines convolution and block summation. Use
-/// [`hash_with_filter`] for comparisons with OpenCV-generated fingerprints.
+/// The entire calculation runs in Rust. Close comparisons use a tiled
+/// frequency transform that preserves the original single-precision rounding.
 pub fn hash(image: &Rgb<'_>) -> Result<Vec<String>, &'static str> {
     image.validate()?;
     Ok(algorithm::hash(image))

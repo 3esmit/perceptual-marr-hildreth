@@ -7,7 +7,7 @@ use std::sync::OnceLock;
 const SIDE: usize = 512;
 
 // BORDER_REFLECT_101 excludes the edge pixel from the reflected copy.
-fn reflect(i: isize, n: usize) -> usize {
+pub(crate) fn reflect(i: isize, n: usize) -> usize {
     if n == 1 {
         return 0;
     }
@@ -18,13 +18,11 @@ fn reflect(i: isize, n: usize) -> usize {
 
 fn blur(image: &Rgb<'_>) -> Vec<u8> {
     let (w, h) = (image.width, image.height);
-    let gray: Vec<_> = image
-        .pixels
-        .chunks_exact(3)
-        .map(|p| {
-            ((9798 * p[0] as u32 + 19235 * p[1] as u32 + 3735 * p[2] as u32 + 16384) >> 15) as u8
-        })
-        .collect();
+    let mut gray = vec![0u8; w * h];
+    for (dst, &[r, g, b]) in gray.iter_mut().zip(image.pixels.as_chunks::<3>().0) {
+        let [r, g, b] = [r, g, b].map(u32::from);
+        *dst = ((9798 * r + 19235 * g + 3735 * b + 16384) >> 15) as u8;
+    }
     // GaussianBlur(7, 7, sigma=0) uses exact multiples of 1/64.
     // Preserve the fractional bits until after both passes.
     let mut tmp = vec![0u16; w + 6];
@@ -137,9 +135,12 @@ fn resize(src: Vec<u8>, w: usize, h: usize) -> Vec<u8> {
             continue;
         }
         let edge = if border(&row) { SIDE / 2 } else { margin };
-        for x in edge..SIDE - edge {
-            let v = a[x].mul_add(wa, b[x] * wb) + c[x].mul_add(wc, d[x] * wd);
-            out[x] = rounded_byte(v);
+        if !border(&row) {
+            // Evaluate a full row so the compiler can vectorize the interior.
+            for x in 0..SIDE {
+                let v = a[x].mul_add(wa, b[x] * wb) + c[x].mul_add(wc, d[x] * wd);
+                out[x] = rounded_byte(v);
+            }
         }
         // Replication on either axis switches both passes to the border path.
         // The optimized filter fuses the first product on the two inner
@@ -171,15 +172,19 @@ fn rounded_byte(v: f32) -> u8 {
     (v.clamp(0.0, 255.0) + 8_388_608.0).to_bits() as u8
 }
 
-// Return false when every block has the same response.
-fn equalize(data: &mut [u8]) -> bool {
-    let mut hist = [0usize; 256];
-    for &v in data.iter() {
-        hist[v as usize] += 1;
+fn equalize(data: &mut [u8]) {
+    // Independent counters avoid a long dependency chain on flat fields.
+    let mut bins = [[0u32; 256]; 4];
+    for group in data.as_chunks::<4>().0 {
+        for (table, &v) in bins.iter_mut().zip(group) {
+            table[v as usize] += 1;
+        }
     }
+    let hist: [usize; 256] =
+        std::array::from_fn(|i| bins.iter().map(|table| table[i] as usize).sum());
     let first = hist.iter().position(|&n| n != 0).unwrap();
     if hist[first] == data.len() {
-        return false;
+        return;
     }
     let scale = 255.0 / (data.len() - hist[first]) as f32;
     let mut lut = [0u8; 256];
@@ -191,10 +196,9 @@ fn equalize(data: &mut [u8]) -> bool {
     for v in data {
         *v = lut[*v as usize];
     }
-    true
 }
 
-fn mh_kernel() -> &'static [f32; 17 * 17] {
+pub(crate) fn mh_kernel() -> &'static [f32; 17 * 17] {
     static KERNEL: OnceLock<[f32; 17 * 17]> = OnceLock::new();
     KERNEL.get_or_init(|| {
         std::array::from_fn(|i| {
@@ -206,43 +210,6 @@ fn mh_kernel() -> &'static [f32; 17 * 17] {
             (2.0 - a) * (a * 0.5).exp()
         })
     })
-}
-
-/// Compute a Marr–Hildreth fingerprint using a caller-supplied 2D filter.
-///
-/// The filter receives a 512×512 equalized grayscale image and a 17×17
-/// kernel, both in row-major order. Return one finite f32 per pixel.
-/// To compare with OpenCV use its `filter2D` with `CV_32F`, a centered
-/// anchor, zero delta and the default reflected border. Use the same
-/// OpenCV build and CPU optimizations as the original fingerprints.
-pub fn hash_with_filter(
-    image: &Rgb<'_>,
-    filter: impl FnOnce(&[u8], &[f32]) -> Result<Vec<f32>, &'static str>,
-) -> Result<Vec<String>, &'static str> {
-    image.validate()?;
-    let mut data = resize(blur(image), image.width, image.height);
-    // Filtering a flat field can still produce distinct rounded responses.
-    equalize(&mut data);
-    let response = filter(&data, mh_kernel())?;
-    if response.len() != SIDE * SIDE || response.iter().any(|v| !v.is_finite()) {
-        return Err("expected a 512x512 finite filter response");
-    }
-    let rows = response.as_chunks::<SIDE>().0;
-    Ok(pack_blocks(|x, y| {
-        let start = x * 16;
-        std::array::from_fn(|dy| {
-            let top = (y + dy) * 16;
-            // OpenCV sums the rounded samples in double precision and
-            // converts each 16×16 block back to float before comparison.
-            let mut sum = 0.0;
-            for row in &rows[top..top + 16] {
-                for &sample in &row[start..start + 16] {
-                    sum += f64::from(sample);
-                }
-            }
-            sum as f32
-        })
-    }))
 }
 
 // Combine the 17x17 filter with the 16x16 sum before applying it. This
@@ -264,31 +231,43 @@ fn block_kernel() -> [[f64; 32]; 32] {
 
 pub fn hash(image: &Rgb<'_>) -> Vec<String> {
     let mut data = resize(blur(image), image.width, image.height);
-    if !equalize(&mut data) {
-        return vec!["00".repeat(72)];
-    }
+    equalize(&mut data);
+    let mut blocks = direct(&data);
+    crate::frequency::refine(&data, &mut blocks);
+    pack_blocks(|x, y| std::array::from_fn(|dy| blocks[y + dy][x]))
+}
+
+fn direct(data: &[u8]) -> crate::frequency::Blocks {
     static KERNEL: OnceLock<[[f64; 32]; 32]> = OnceLock::new();
     let kernel = KERNEL.get_or_init(block_kernel);
-    // Accumulate three vertical neighbors together, preserving the order of
-    // each floating-point sum. Only the top and left edges need reflection
-    // since the last block ends at 30 * 16 + 31 - 8 = 503 on either axis.
-    let column = |x: usize, y: usize| {
-        let mut sums = [0.0; 3];
-        for (j, row) in kernel.iter().enumerate() {
-            let [a, b, c] = std::array::from_fn(|dy| {
-                let start = SIDE * ((y + dy) * 16 + j).abs_diff(8);
-                &data[start..start + SIDE]
-            });
-            for (i, &w) in row.iter().enumerate() {
-                let col = (x * 16 + i).abs_diff(8);
-                sums[0] += w * f64::from(a[col]);
-                sums[1] += w * f64::from(b[col]);
-                sums[2] += w * f64::from(c[col]);
+    let mut blocks = [[0.; 31]; 31];
+    let mut row = [0u8; SIDE + 8];
+    for (y, out) in blocks.iter_mut().enumerate() {
+        if y % 4 == 3 {
+            continue;
+        }
+        let mut acc = [[0.; 4]; 31];
+        for (j, weights) in kernel.iter().enumerate() {
+            let start = SIDE * (y * 16 + j).abs_diff(8);
+            row[8..].copy_from_slice(&data[start..start + SIDE]);
+            for n in 0..8 {
+                row[n] = row[16 - n];
+            }
+            for (x, sum) in acc.iter_mut().enumerate() {
+                if x % 4 == 3 {
+                    continue;
+                }
+                let part = &row[x * 16..x * 16 + 32];
+                for (i, &sample) in part.iter().enumerate() {
+                    sum[i % 4] += f64::from(sample) * weights[i];
+                }
             }
         }
-        sums.map(|sum| sum as f32)
-    };
-    pack_blocks(column)
+        for (dst, vals) in out.iter_mut().zip(acc) {
+            *dst = vals.iter().sum::<f64>() as f32;
+        }
+    }
+    blocks
 }
 
 fn pack_blocks(column: impl Fn(usize, usize) -> [f32; 3]) -> Vec<String> {
@@ -305,6 +284,67 @@ fn pack_blocks(column: impl Fn(usize, usize) -> [f32; 3]) -> Vec<String> {
 }
 
 #[test]
+fn selective_refinement_agrees_with_filtering_every_tile() {
+    // Include noise, long flat runs and sharp borders in the same tile.
+    let mut state = 73u32;
+    let data: Vec<u8> = (0..SIDE * SIDE)
+        .map(|n| {
+            state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+            if n % SIDE > 270 {
+                57
+            } else {
+                (state >> 24) as u8
+            }
+        })
+        .collect();
+    let mut selected = direct(&data);
+    crate::frequency::refine(&data, &mut selected);
+    let full = crate::frequency::all_blocks(&data);
+    let signature = |grid: &crate::frequency::Blocks| {
+        pack_blocks(|x, y| std::array::from_fn(|dy| grid[y + dy][x]))
+    };
+    assert_eq!(signature(&selected), signature(&full));
+}
+
+#[test]
+fn flat_fields_include_rounding_at_the_zero_padded_tiles() {
+    let image = Rgb {
+        width: 1,
+        height: 1,
+        pixels: &[85; 3],
+    };
+    // The final group on each axis overlaps the padded frequency tiles.
+    assert_eq!(
+        hash(&image),
+        [format!(
+            "{}000000000000000048",
+            "000000000000000049".repeat(7)
+        )]
+    );
+}
+
+#[test]
+fn diagonal_crosses_horizontal_and_vertical_tile_edges() {
+    let pixels: Vec<_> = (0..128 * 128)
+        .flat_map(|i| [if i % 128 <= i / 128 { 255 } else { 0 }; 3])
+        .collect();
+    let image = Rgb {
+        width: 128,
+        height: 128,
+        pixels: &pixels,
+    };
+    // Full 72-byte Marr–Hildreth result from OpenCV 5.1 with IPP AVX2.
+    assert_eq!(
+        hash(&image),
+        [concat!(
+            "9b8100140120012400dfcdc080010001240013efe6e04120012400",
+            "f869b7f370200124009b30d1bbf9b8100049ec370cd27dfcdc0800",
+            "dcf220e091fefe6e04c3b3e9138fc6e37f37"
+        )]
+    );
+}
+
+#[test]
 fn resize_matches_opencv_at_half_steps() {
     // A three-pixel row takes the fixed-point interpolation path.
     let narrow = vec![
@@ -318,43 +358,6 @@ fn resize_matches_opencv_at_half_steps() {
     corner[5..8].copy_from_slice(&[148, 153, 154]);
     corner[13..16].copy_from_slice(&[147, 152, 153]);
     assert_eq!(resize(corner, 8, 9)[6 * SIDE + 422], 154);
-}
-
-#[test]
-fn filtered_flat_input_keeps_rounded_responses_and_transposed_blocks() {
-    let image = Rgb {
-        width: 1,
-        height: 1,
-        pixels: &[85; 3],
-    };
-    let signature = hash_with_filter(&image, |data, kernel| {
-        assert_eq!(data.len(), SIDE * SIDE);
-        assert!(data.iter().all(|&value| value == 85));
-        assert_eq!(kernel.len(), 17 * 17);
-        assert_eq!(kernel[8 * 17 + 8], 2.0);
-        assert!(kernel[0] < -2.6e8);
-        let mut response = vec![0.0; data.len()];
-        // Column 1, row 2 is bit 5 in the first 3×3 neighborhood.
-        response[32 * SIDE + 16] = 1.0;
-        Ok(response)
-    })
-    .unwrap();
-    assert_eq!(signature, [format!("04{}", "00".repeat(71))]);
-}
-
-#[test]
-fn rejects_invalid_filter_results() {
-    let image = Rgb {
-        width: 1,
-        height: 1,
-        pixels: &[0; 3],
-    };
-    assert_eq!(
-        hash_with_filter(&image, |_, _| Err("filter error")),
-        Err("filter error")
-    );
-    assert!(hash_with_filter(&image, |_, _| Ok(vec![])).is_err());
-    assert!(hash_with_filter(&image, |data, _| Ok(vec![f32::NAN; data.len()])).is_err());
 }
 
 #[test]
